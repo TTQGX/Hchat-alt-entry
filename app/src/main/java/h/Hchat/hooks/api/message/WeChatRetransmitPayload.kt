@@ -198,7 +198,7 @@ object WeChatRetransmitPayloadFactory {
         val raw = message.content.orEmpty()
         val body = message.bodyContent()
         return when {
-            appMessage -> body.ifBlank { raw }
+            appMessage -> raw.ifBlank { body }
             message.isShareCard() -> body.ifBlank { raw }
             message.isText() && message.isGroupChat() -> body.ifBlank { raw }
             else -> raw
