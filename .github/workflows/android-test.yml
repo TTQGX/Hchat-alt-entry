@@ -25,9 +25,6 @@ jobs:
         with:
           packages: platform-tools
 
-      - name: 安装 Android 37 平台
-        run: sdkmanager "platforms;android-37"
-
       - name: 准备测试构建配置
         run: |
           set -e
