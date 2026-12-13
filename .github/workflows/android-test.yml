@@ -25,6 +25,257 @@ jobs:
         with:
           packages: platform-tools
 
+      - name: 应用联系人数据库验证和诊断修改
+        run: |
+          set -e
+          git status --short
+
+          python3 - <<'PY'
+          from pathlib import Path
+          from textwrap import dedent
+
+          def replace_once(text, old, new):
+              if text.count(old) != 1:
+                  raise SystemExit(
+                      "源码与补丁不匹配，停止构建。匹配目标："
+                      + old[:100]
+                  )
+              return text.replace(old, new, 1)
+
+          root = Path("app/src/main/java/h/Hchat")
+          p = root / "hooks/api/runtime/WeChatDatabaseApi.java"
+          s = p.read_text(encoding="utf-8")
+
+          s = replace_once(
+              s,
+              "    private volatile List<String> messageTables;",
+              """    private volatile List<String> messageTables;
+              private final java.util.concurrent.atomic.AtomicInteger
+                      contactDbLogCount =
+                      new java.util.concurrent.atomic.AtomicInteger();"""
+          )
+
+          s = replace_once(
+              s,
+              "Method method = findQueryMethod(wrapper.getClass());",
+              "Method method = queryMethod;"
+          )
+
+          s = replace_once(
+              s,
+              "KavaReflector.invoke(queryMethod, dbWrapper, sql, args)",
+              "KavaReflector.invokeOrThrow(queryMethod, dbWrapper, sql, args)"
+          )
+
+          s = replace_once(
+              s,
+              '            if (logError) log("SQL 查询异常: " + e.getMessage() + " sql=" + sql);',
+              """            if (logError) {
+                          Throwable cause =
+                                  e.getCause() != null ? e.getCause() : e;
+                          contactDbDiagnostic(
+                                  "query-failed exception="
+                                  + cause.getClass().getName());
+                      }"""
+          )
+
+          s = replace_once(
+              s,
+              "if (method == null || method.getReturnType() != Cursor.class) return false;",
+              """if (method == null || KavaReflector.isStatic(method)
+                          || !Cursor.class.isAssignableFrom(
+                                  method.getReturnType())) return false;"""
+          )
+
+          s = replace_once(
+              s,
+              """        if (!isAvailable()) {
+                      return false;
+                  }
+                  Object storage = getCoreStorage();
+                  if (storage == null) return false;""",
+              """        if (!isAvailable()) {
+                      contactDbDiagnostic("locator-not-ready");
+                      return false;
+                  }
+                  Object storage = getCoreStorage();
+                  if (storage == null) {
+                      contactDbDiagnostic("core-storage-unavailable");
+                      return false;
+                  }"""
+          )
+
+          start_marker = "    private Object findDbWrapper(Object storage) {"
+          end_marker = "    private void enqueueNestedObjects("
+
+          if s.count(start_marker) != 1 or s.count(end_marker) != 1:
+              raise SystemExit("数据库选择方法不匹配，停止构建。")
+
+          start = s.index(start_marker)
+          end = s.index(end_marker, start)
+
+          replacement = dedent("""
+              private Object findDbWrapper(Object storage) {
+                  if (storage == null) return null;
+
+                  Set<Object> visited = Collections.newSetFromMap(
+                          new IdentityHashMap<>());
+                  ArrayDeque<Object> queue = new ArrayDeque<>();
+                  queue.add(storage);
+
+                  int scanned = 0;
+                  int queryCandidates = 0;
+
+                  while (!queue.isEmpty() && scanned < 256) {
+                      Object current = queue.removeFirst();
+                      if (current == null || !visited.add(current)) continue;
+                      scanned++;
+
+                      List<Method> methods = new ArrayList<>();
+                      Class<?> owner = current.getClass();
+
+                      while (owner != null && owner != Object.class) {
+                          for (Method method :
+                                  KavaReflector.declaredMethods(owner)) {
+                              if (isQueryMethod(method)
+                                      && !methods.contains(method)) {
+                                  methods.add(method);
+                              }
+                          }
+                          owner = owner.getSuperclass();
+                      }
+
+                      methods.sort((left, right) -> Integer.compare(
+                              queryPriority(right),
+                              queryPriority(left)));
+
+                      for (Method method : methods) {
+                          queryCandidates++;
+                          if (!hasContactTable(current, method)) continue;
+
+                          queryMethod = method;
+                          contactDbDiagnostic(
+                                  "database-validated wrapper="
+                                  + current.getClass().getName()
+                                  + " method=" + method.getName());
+                          return current;
+                      }
+
+                      if (queue.size() < 256) {
+                          enqueueNestedObjects(current, queue, visited);
+                      }
+                  }
+
+                  contactDbDiagnostic(
+                          "no-validated-contact-database scanned="
+                          + scanned + " candidates=" + queryCandidates);
+                  return null;
+              }
+
+              private boolean hasContactTable(
+                      Object wrapper, Method method) {
+                  Cursor cursor = null;
+                  try {
+                      Object value = KavaReflector.invokeOrThrow(
+                              method,
+                              wrapper,
+                              "SELECT name FROM sqlite_master "
+                                      + "WHERE type=? AND name=?",
+                              new String[]{"table", "rcontact"});
+
+                      if (!(value instanceof Cursor)) return false;
+                      cursor = (Cursor) value;
+                      int index = cursor.getColumnIndex("name");
+
+                      return index >= 0
+                              && cursor.moveToFirst()
+                              && "rcontact".equalsIgnoreCase(
+                                      cursor.getString(index));
+                  } catch (Throwable ignored) {
+                      return false;
+                  } finally {
+                      if (cursor != null) {
+                          try {
+                              cursor.close();
+                          } catch (Throwable ignored) {
+                          }
+                      }
+                  }
+              }
+
+              private void contactDbDiagnostic(String message) {
+                  if (contactDbLogCount.getAndIncrement() < 16) {
+                      log("[ContactDbTest] " + message);
+                  }
+              }
+
+          """)
+
+          s = s[:start] + replacement + s[end:]
+          p.write_text(s, encoding="utf-8")
+
+          p = root / "hooks/api/core/WechatApiFeature.java"
+          s = p.read_text(encoding="utf-8")
+          s = replace_once(
+              s,
+              'return message.contains("失败")',
+              '''return message.contains("[ContactDbTest]")
+                          || message.contains("失败")'''
+          )
+          p.write_text(s, encoding="utf-8")
+
+          p = root / (
+              "hooks/items/selectedmessages/"
+              "SelectedMessageContactRepository.kt"
+          )
+          s = p.read_text(encoding="utf-8")
+
+          s = replace_once(
+              s,
+              "        val loaded = loadFresh(friendsOnly)",
+              '''        val loaded = loadFresh(friendsOnly)
+                  h.Hchat.utils.HLog.e(
+                      "[Hchat:ContactDbTest] picker-result count=${loaded.size}"
+                  )'''
+          )
+
+          s = replace_once(
+              s,
+              "        val api = WeChatApis.contact().contacts() ?: return emptyList()",
+              '''        val api = WeChatApis.contact().contacts() ?: run {
+                      h.Hchat.utils.HLog.e(
+                          "[Hchat:ContactDbTest] contacts-api-missing"
+                      )
+                      return emptyList()
+                  }'''
+          )
+
+          s = replace_once(
+              s,
+              "        if (!api.isAvailable) return emptyList()",
+              '''        if (!api.isAvailable) {
+                      h.Hchat.utils.HLog.e(
+                          "[Hchat:ContactDbTest] contacts-api-not-ready"
+                      )
+                      return emptyList()
+                  }'''
+          )
+          p.write_text(s, encoding="utf-8")
+
+          p = Path("app/build.gradle.kts")
+          s = p.read_text(encoding="utf-8")
+          s = replace_once(
+              s,
+              "isMinifyEnabled = true",
+              "isMinifyEnabled = false"
+          )
+          s = replace_once(
+              s,
+              "isShrinkResources = true",
+              "isShrinkResources = false"
+          )
+          p.write_text(s, encoding="utf-8")
+          PY
       - name: 准备测试构建配置
         run: |
           set -e
