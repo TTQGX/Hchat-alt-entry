@@ -25,7 +25,7 @@ jobs:
         with:
           cache-cleanup: always
           cache-read-only: false
-          validate-wrappers: false
+          validate-wrapper: false
 
       - name: 配置 Android SDK
         uses: android-actions/setup-android@v3
@@ -42,7 +42,7 @@ jobs:
             apk_name="Hchat-test-signed.apk"
           fi
 
-          echo "HCAT_VERSION_NAME=test.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "HCAT_VERSION_NAME=alt-entry-test.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
           echo "HCAT_VERSION_CODE=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
           echo "HCAT_APK_NAME=${apk_name}" >> "$GITHUB_ENV"
 
@@ -50,23 +50,27 @@ jobs:
           sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/' app/build.gradle.kts
           sed -i 's/isShrinkResources = true/isShrinkResources = false/' app/build.gradle.kts
 
-      - name: 还原签名证书
-        env:
-          HCAT_KEYSTORE_BASE64: ${{ secrets.HCAT_KEYSTORE_BASE64 }}
+      - name: 生成一次性测试签名
         run: |
           set -e
-          if [ -z "$HCAT_KEYSTORE_BASE64" ]; then
-            echo "Missing secret: HCAT_KEYSTORE_BASE64"
-            exit 1
-          fi
+          password="$(openssl rand -hex 16)"
+          echo "::add-mask::$password"
+          echo "HCAT_STORE_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "HCAT_KEY_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "HCAT_KEY_ALIAS=hchat-test" >> "$GITHUB_ENV"
           mkdir -p app/keystore
-          echo "$HCAT_KEYSTORE_BASE64" | base64 -d > app/keystore/。。.jks
+          keytool -genkeypair -noprompt \
+            -keystore "app/keystore/。。.jks" \
+            -storetype JKS \
+            -storepass "$password" \
+            -keypass "$password" \
+            -alias "$HCAT_KEY_ALIAS" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 3650 \
+            -dname "CN=Hchat Test"
 
       - name: 构建无 R8 测试 APK
-        env:
-          HCAT_STORE_PASSWORD: ${{ secrets.HCAT_STORE_PASSWORD }}
-          HCAT_KEY_ALIAS: ${{ secrets.HCAT_KEY_ALIAS }}
-          HCAT_KEY_PASSWORD: ${{ secrets.HCAT_KEY_PASSWORD }}
         run: sh ./gradlew :app:assembleRelease --build-cache --parallel --no-watch-fs -x lintVitalRelease
 
       - name: 上传测试 APK
